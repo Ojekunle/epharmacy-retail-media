@@ -7,6 +7,9 @@ Every training run produces a *candidate* model. It is logged to MLflow and
 only promoted to models/ (what the API serves) if it is at least as good as
 the current *champion*. A worse model can never silently go live.
 
+The model card also stores a reference profile of the training features,
+which the API uses to detect drift in live traffic.
+
 Usage:
     python -m rmds.uplift
     mlflow ui --backend-store-uri sqlite:///mlflow.db   # browse runs
@@ -22,6 +25,8 @@ import numpy as np
 import pandas as pd
 from lightgbm import LGBMClassifier
 from sklearn.model_selection import train_test_split
+
+from rmds.drift import reference_profile
 
 DATA_PATH = "data/ad_requests.parquet"
 MODEL_DIR = Path("models")                 # champion: what the API serves
@@ -96,8 +101,8 @@ def share_of_uplift_captured(score, true_uplift, share=TARGET_SHARE):
     return true_uplift[top].sum() / true_uplift.sum()
 
 
-def save_model(model, metrics, n_train, version, directory):
-    """Save the model and a model card describing it to `directory`."""
+def save_model(model, metrics, train, version, directory):
+    """Save the model and a model card (incl. drift reference) to `directory`."""
     directory.mkdir(parents=True, exist_ok=True)
     joblib.dump(model, directory / "uplift_model.joblib")
 
@@ -106,8 +111,10 @@ def save_model(model, metrics, n_train, version, directory):
         "model_type": "T-learner (2x LightGBM)",
         "features": FEATURES,
         "params": MODEL_PARAMS,
-        "train_rows": n_train,
+        "train_rows": len(train),
         "metrics": metrics,
+        # Fingerprint of the training data, used by the API's /drift check.
+        "reference_profile": reference_profile(train, FEATURES),
     }
     (directory / "model_card.json").write_text(json.dumps(card, indent=2))
 
@@ -177,7 +184,7 @@ def main():
         }
         mlflow.log_metrics(metrics)
 
-        save_model(model, metrics, len(train), version, CANDIDATE_DIR)
+        save_model(model, metrics, train, version, CANDIDATE_DIR)
         mlflow.log_artifact(str(CANDIDATE_DIR / "uplift_model.joblib"))
         mlflow.log_artifact(str(CANDIDATE_DIR / "model_card.json"))
 
