@@ -3,18 +3,25 @@
 T-learner: train one model on shoppers who saw the ad and one on the
 holdout. Predicted uplift = P(buy | ad) - P(buy | no ad).
 
-We then compare targeting rules: if the ad can only be shown to a share of
-shoppers, which rule captures the most extra (incremental) purchases?
+We compare targeting rules (if the ad can only be shown to a share of
+shoppers, which rule captures the most extra purchases?), then save the
+model and a model card for the real-time API.
 
 Usage:
     python -m rmds.uplift
 """
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import joblib
 import numpy as np
 import pandas as pd
 from lightgbm import LGBMClassifier
 from sklearn.model_selection import train_test_split
 
 DATA_PATH = "data/ad_requests.parquet"
+MODEL_DIR = Path("models")
 TARGET_SHARE = 0.30   # show the ad to the top 30% of shoppers
 SEED = 42
 
@@ -76,6 +83,27 @@ def share_of_uplift_captured(score, true_uplift, share=TARGET_SHARE):
     return true_uplift[top].sum() / true_uplift.sum()
 
 
+def save_model(model, metrics, n_train):
+    """Save the model and a model card describing it.
+
+    The version is a UTC timestamp, so every training run is traceable.
+    """
+    MODEL_DIR.mkdir(exist_ok=True)
+    version = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    joblib.dump(model, MODEL_DIR / "uplift_model.joblib")
+
+    card = {
+        "model_version": version,
+        "model_type": "T-learner (2x LightGBM)",
+        "features": FEATURES,
+        "params": MODEL_PARAMS,
+        "train_rows": n_train,
+        "metrics": metrics,
+    }
+    (MODEL_DIR / "model_card.json").write_text(json.dumps(card, indent=2))
+    return version
+
+
 def main():
     df = pd.read_parquet(DATA_PATH)
     train, test = train_test_split(df, test_size=0.3, random_state=SEED)
@@ -86,6 +114,7 @@ def main():
         train["converted"].to_numpy(),
     )
 
+    # --- Evaluate targeting rules on the test set -----------------------------
     true_uplift = test["true_uplift"].to_numpy()
     scores = {
         "uplift model (T-learner)": model.predict_uplift(test[FEATURES]),
@@ -95,13 +124,27 @@ def main():
 
     print(f"Show the ad to the top {TARGET_SHARE:.0%} of shoppers. "
           f"Share of all extra purchases captured:")
+    captured = {}
     for name, score in scores.items():
-        captured = share_of_uplift_captured(score, true_uplift)
-        print(f"  {name:<26}{captured:6.0%}")
+        captured[name] = share_of_uplift_captured(score, true_uplift)
+        print(f"  {name:<26}{captured[name]:6.0%}")
 
     corr = np.corrcoef(scores["uplift model (T-learner)"], true_uplift)[0, 1]
     print(f"\nCorrelation of predicted vs true uplift: {corr:.2f}")
 
+    # --- Save for serving -----------------------------------------------------
+    metrics = {
+        "captured_top30_uplift": round(captured["uplift model (T-learner)"], 3),
+        "captured_top30_purchase_prob": round(captured["purchase probability"], 3),
+        "captured_top30_random": round(captured["random"], 3),
+        "corr_with_true_uplift": round(float(corr), 3),
+    }
+    version = save_model(model, metrics, len(train))
+    print(f"\nSaved model version {version} to {MODEL_DIR}/")
+
 
 if __name__ == "__main__":
-    main()
+    # Import from the package so the model is saved as rmds.uplift.TLearner,
+    # not __main__.TLearner, which the API couldn't load.
+    from rmds.uplift import main as _main
+    _main()
