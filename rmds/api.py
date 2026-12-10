@@ -7,6 +7,7 @@ incremental sales (predicted uplift x price) and returns the top ads.
 Endpoints:
     GET  /health    liveness check + live model version
     GET  /metrics   request counts, error counts, latency percentiles
+    GET  /drift     PSI of recent traffic vs. the training data, per feature
     POST /v1/rank   rank candidate sponsored products for one page view
 
 Every ranking decision is written as one structured JSON log line, so any
@@ -30,8 +31,12 @@ import pandas as pd
 from fastapi import FastAPI, Request
 from pydantic import BaseModel, Field
 
+from rmds.drift import psi, status
+
 MODEL_DIR = Path("models")
 LATENCY_WINDOW = 10_000   # latency percentiles over the last N rank requests
+DRIFT_WINDOW = 3_000      # drift is computed over the last N scored rows
+DRIFT_MIN_ROWS = 500      # fewer rows than this: too noisy to judge
 
 # --- Logging -----------------------------------------------------------------
 # One JSON object per line: easy for log tools to search and filter.
@@ -54,6 +59,8 @@ metrics = {
     "started_at": time.time(),
     "requests_by_status": Counter(),   # e.g. {"200": 950, "422": 12, "500": 1}
     "rank_latency_ms": deque(maxlen=LATENCY_WINDOW),
+    # Recent model inputs (feature values only, no personal data).
+    "recent_features": deque(maxlen=DRIFT_WINDOW),
 }
 
 
@@ -164,6 +171,38 @@ def get_metrics():
     }
 
 
+@app.get("/drift")
+def get_drift():
+    """Compare recent live traffic with the training data, feature by feature.
+
+    Status per feature from PSI: ok (< 0.1), watch (0.1-0.25), alert (> 0.25).
+    The overall status is the worst feature status.
+    """
+    rows = len(metrics["recent_features"])
+    if rows < DRIFT_MIN_ROWS:
+        return {"status": "insufficient_data", "rows": rows, "min_rows": DRIFT_MIN_ROWS}
+
+    live = np.array(metrics["recent_features"])
+    profile = state["card"]["reference_profile"]
+    features = state["card"]["features"]
+
+    report = {}
+    for j, f in enumerate(features):
+        score = psi(profile[f], live[:, j])
+        report[f] = {"psi": round(score, 3), "status": status(score)}
+
+    order = ["ok", "watch", "alert"]
+    overall = max((r["status"] for r in report.values()), key=order.index)
+    drifted = [f for f, r in report.items() if r["status"] != "ok"]
+
+    if overall == "alert":
+        log_event("drift_alert", model_version=state["card"]["model_version"],
+                  drifted=drifted, rows=rows)
+
+    return {"status": overall, "rows": rows, "drifted_features": drifted,
+            "features": report}
+
+
 @app.post("/v1/rank", response_model=RankResponse)
 def rank(req: RankRequest):
     start = time.perf_counter()
@@ -185,6 +224,9 @@ def rank(req: RankRequest):
             "prior_brand_purchases": [c.prior_brand_purchases for c in eligible],
             "price_eur": [c.price_eur for c in eligible],
         })[state["card"]["features"]]
+
+        # Keep the model inputs for drift monitoring.
+        metrics["recent_features"].extend(X.to_numpy(dtype=float))
 
         # 3. Score: expected extra sales if we show this ad.
         uplift = state["model"].predict_uplift(X).clip(min=0)
