@@ -9,14 +9,19 @@ Endpoints:
     GET  /metrics   request counts, error counts, latency percentiles
     POST /v1/rank   rank candidate sponsored products for one page view
 
+Every ranking decision is written as one structured JSON log line, so any
+single request can be traced later ("why didn't campaign C2 show?").
+
 Usage:
     uvicorn rmds.api:app --reload
     Then open http://127.0.0.1:8000/docs
 """
 import json
+import logging
 import time
 from collections import Counter, deque
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 import joblib
@@ -27,6 +32,18 @@ from pydantic import BaseModel, Field
 
 MODEL_DIR = Path("models")
 LATENCY_WINDOW = 10_000   # latency percentiles over the last N rank requests
+
+# --- Logging -----------------------------------------------------------------
+# One JSON object per line: easy for log tools to search and filter.
+logging.basicConfig(level=logging.INFO, format="%(message)s")
+logger = logging.getLogger("rmds.api")
+
+
+def log_event(event, **fields):
+    """Write one structured log line with a UTC timestamp."""
+    record = {"ts": datetime.now(timezone.utc).isoformat(), "event": event, **fields}
+    logger.info(json.dumps(record))
+
 
 # Loaded once at startup, not on every request (loading takes ~100 ms).
 state = {}
@@ -44,6 +61,7 @@ metrics = {
 async def lifespan(app: FastAPI):
     state["model"] = joblib.load(MODEL_DIR / "uplift_model.joblib")
     state["card"] = json.loads((MODEL_DIR / "model_card.json").read_text())
+    log_event("startup", model_version=state["card"]["model_version"])
     yield
 
 
@@ -58,11 +76,12 @@ async def track_requests(request: Request, call_next):
     start = time.perf_counter()
     try:
         response = await call_next(request)
-    except Exception:
+    except Exception as exc:
         metrics["requests_by_status"]["500"] += 1   # our bug, not the caller's
+        log_event("server_error", path=request.url.path, error=repr(exc))
         raise
     metrics["requests_by_status"][str(response.status_code)] += 1
-    if request.url.path == "/v1/rank":
+    if request.url.path == "/v1/rank" and response.status_code == 200:
         metrics["rank_latency_ms"].append((time.perf_counter() - start) * 1000)
     return response
 
@@ -182,10 +201,26 @@ def rank(req: RankRequest):
                 expected_incremental_sales_eur=round(float(expected_sales[i]), 4),
             ))
 
+    latency_ms = round((time.perf_counter() - start) * 1000, 2)
+
+    # 5. One structured log line per decision: enough to explain it later.
+    #    No personal data is logged, only the request ID and model outputs.
+    log_event(
+        "rank",
+        request_id=req.request_id,
+        model_version=state["card"]["model_version"],
+        n_candidates=len(req.candidates),
+        shown=[a.campaign_id for a in ads],
+        not_shown=[c.campaign_id for c in eligible
+                   if c.campaign_id not in {a.campaign_id for a in ads}],
+        excluded_rx=excluded,
+        latency_ms=latency_ms,
+    )
+
     return RankResponse(
         request_id=req.request_id,
         model_version=state["card"]["model_version"],
         ads=ads,
         excluded=excluded,
-        latency_ms=round((time.perf_counter() - start) * 1000, 2),
+        latency_ms=latency_ms,
     )
