@@ -14,6 +14,7 @@ Usage:
 """
 import numpy as np
 import pandas as pd
+from pathlib import Path
 
 # --- Experiment design -------------------------------------------------------
 HOLDOUT_SHARE = 0.10        # share of requests where the ad is held out (ghost ad)
@@ -151,6 +152,12 @@ def main():
     print(shown.groupby("converted")["clicked"].mean().round(4))
     print()
     print(f"Total ad spend: EUR {df['ad_cost_eur'].sum():,.2f}")
+
+
+def main():
+    Path("data").mkdir(exist_ok=True)
+    df = simulate()
+    ...rest stays the same...
 
 
 if __name__ == "__main__":
