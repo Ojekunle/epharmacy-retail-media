@@ -13,6 +13,7 @@ from scipy import stats
 
 DATA_PATH = "data/ad_requests.parquet"
 CONFIDENCE = 0.95
+NEW_CUSTOMER_DAYS = 90
 
 
 def lift_test(y, t, confidence=CONFIDENCE):
@@ -91,6 +92,48 @@ def roas_comparison(df):
     }
 
 
+def assign_segment(df):
+    """Label each request as 'loyal', 'new' or 'other'.
+
+    Order matters: a new customer who already bought the brand counts as loyal.
+    """
+    return np.select(
+        [df["prior_brand_purchases"] > 0, df["tenure_days"] < NEW_CUSTOMER_DAYS],
+        ["loyal", "new"],
+        default="other",
+    )
+
+
+def credit_by_segment(df):
+    """Compare last-click credit with true incremental revenue per segment.
+
+    Args:
+        df: Ad requests with treatment, clicked, revenue_eur, prior_brand_purchases,
+            tenure_days.
+
+    Returns:
+        DataFrame with, per segment: share of requests, last-click revenue,
+        incremental revenue, and each as a share of the total.
+    """
+    segment = assign_segment(df)
+    rows = []
+    for name, g in df.groupby(segment):
+        shown = g[g["treatment"] == 1]
+        holdout = g[g["treatment"] == 0]
+        rows.append({
+            "segment": name,
+            "requests_share": len(g) / len(df),
+            "last_click_rev": shown.loc[shown["clicked"] == 1, "revenue_eur"].sum(),
+            # Same formula as incremental ROAS, but within the segment.
+            "incremental_rev": (shown["revenue_eur"].mean()
+                                - holdout["revenue_eur"].mean()) * len(shown),
+        })
+    out = pd.DataFrame(rows).set_index("segment").loc[["loyal", "new", "other"]]
+    out["last_click_share"] = out["last_click_rev"] / out["last_click_rev"].sum()
+    out["incremental_share"] = out["incremental_rev"] / out["incremental_rev"].sum()
+    return out
+
+
 def format_p_value(p):
     """Report tiny p-values as '< 0.001' instead of a misleading 0."""
     return "< 0.001" if p < 0.001 else f"{p:.3f}"
@@ -120,6 +163,15 @@ def main():
     print(f"  last-click   : {roas['last_click_roas']:6.1f}x")
     print(f"  incremental  : {roas['incremental_roas']:6.1f}x "
           f"(95% CI {low:.1f}x to {high:.1f}x)")
+    print()
+
+    # --- Who gets the credit --------------------------------------------------
+    seg = credit_by_segment(df)
+    print("Credit by segment")
+    print(f"  {'segment':<8}{'requests':>10}{'last-click':>12}{'incremental':>13}")
+    for name, r in seg.iterrows():
+        print(f"  {name:<8}{r['requests_share']:>10.0%}"
+              f"{r['last_click_share']:>12.0%}{r['incremental_share']:>13.0%}")
 
 
 if __name__ == "__main__":
