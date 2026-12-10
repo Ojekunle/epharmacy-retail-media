@@ -16,11 +16,16 @@ import numpy as np
 import pandas as pd
 
 # --- Experiment design -------------------------------------------------------
-HOLDOUT_SHARE = 0.10      # share of requests where the ad is held out (ghost ad)
-NEW_CUSTOMER_DAYS = 90    # customers younger than this count as "new"
+HOLDOUT_SHARE = 0.10        # share of requests where the ad is held out (ghost ad)
+NEW_CUSTOMER_DAYS = 90      # customers younger than this count as "new"
 
-# --- Purchase model (log-odds scale) -----------------------------------------
-BASE_INTERCEPT = -4.6     # gives a realistic 1-5% chance of buying a given brand
+# --- Purchase and click model (log-odds scale) -------------------------------
+BASE_INTERCEPT = -4.6       # gives a realistic 1-5% chance of buying a given brand
+CLICK_INTERCEPT = -4.7      # gives a ~2-3% click-through rate
+BUYER_CLICK_MULTIPLIER = 4  # buyers click more -> biases last-click attribution
+MAX_CLICK_PROB = 0.9
+
+OUTPUT_PATH = "data/ad_requests.parquet"
 
 
 def sigmoid(x):
@@ -51,9 +56,13 @@ def simulate(n=300_000, seed=42):
             price_eur              Price of the advertised product (EUR).
             bid_eur                Cost per click (CPC) the brand pays (EUR).
 
-        Experiment and outcome:
+        Experiment and outcomes:
             treatment              1 = ad shown, 0 = ghost-ad holdout.
             converted              1 if the customer bought the brand.
+            clicked                1 if the customer clicked the ad
+                                   (always 0 in the holdout).
+            revenue_eur            Revenue from the purchase (EUR).
+            ad_cost_eur            CPC charge, billed only on a click (EUR).
 
         Evaluation only (never a model input):
             true_uplift            P(buy | ad) - P(buy | no ad). Known only
@@ -110,15 +119,40 @@ def simulate(n=300_000, seed=42):
     p_buy = np.where(df["treatment"] == 1, p_ad, p_no_ad)
     df["converted"] = (rng.random(n) < p_buy).astype(int)
 
+    # --- Clicks ---------------------------------------------------------------
+    p_click = sigmoid(CLICK_INTERCEPT + 0.7 * df["affinity_match"] + 0.6 * loyal)
+    # Customers who were going to buy anyway click more often. Last-click
+    # attribution then credits the ad for sales it didn't cause.
+    p_click = np.where(
+        df["converted"] == 1,
+        np.minimum(p_click * BUYER_CLICK_MULTIPLIER, MAX_CLICK_PROB),
+        p_click,
+    )
+    # The holdout never saw the ad, so it can't click.
+    df["clicked"] = ((rng.random(n) < p_click) & (df["treatment"] == 1)).astype(int)
+
+    # --- Money ----------------------------------------------------------------
+    df["revenue_eur"] = df["converted"] * df["price_eur"]
+    df["ad_cost_eur"] = df["clicked"] * df["bid_eur"]  # CPC: billed per click
+
     return df
+
+
+def main():
+    df = simulate()
+    df.to_parquet(OUTPUT_PATH, index=False)  # Parquet: compressed, columnar
+    print(f"Saved {len(df):,} rows to {OUTPUT_PATH}")
+    print()
+    print("By group (0 = holdout, 1 = ad shown):")
+    print(df.groupby("treatment")[["converted", "clicked"]].mean().round(4))
+    print()
+    shown = df[df["treatment"] == 1]
+    print("Click rate: buyers vs non-buyers (ad shown only):")
+    print(shown.groupby("converted")["clicked"].mean().round(4))
+    print()
+    print(f"Total ad spend: EUR {df['ad_cost_eur'].sum():,.2f}")
 
 
 if __name__ == "__main__":
     # Runs only when the file is executed directly, not when it's imported.
-    df = simulate()
-    print("Conversion rate by group (0 = holdout, 1 = ad shown):")
-    print(df.groupby("treatment")["converted"].mean().round(4))
-    print()
-    loyal = df["prior_brand_purchases"] > 0
-    print("Loyal vs not: conversion and true uplift")
-    print(df.groupby(loyal)[["converted", "true_uplift"]].mean().round(4))
+    main()
