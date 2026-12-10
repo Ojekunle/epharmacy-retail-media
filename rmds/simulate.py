@@ -12,9 +12,10 @@ our measurement and models recover it.
 Usage:
     python -m rmds.simulate
 """
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
-from pathlib import Path
 
 # --- Experiment design -------------------------------------------------------
 HOLDOUT_SHARE = 0.10        # share of requests where the ad is held out (ghost ad)
@@ -140,6 +141,7 @@ def simulate(n=300_000, seed=42):
 
 
 def main():
+    Path("data").mkdir(exist_ok=True)  # data/ is git-ignored, so create it if missing
     df = simulate()
     df.to_parquet(OUTPUT_PATH, index=False)  # Parquet: compressed, columnar
     print(f"Saved {len(df):,} rows to {OUTPUT_PATH}")
@@ -152,12 +154,6 @@ def main():
     print(shown.groupby("converted")["clicked"].mean().round(4))
     print()
     print(f"Total ad spend: EUR {df['ad_cost_eur'].sum():,.2f}")
-
-
-def main():
-    Path("data").mkdir(exist_ok=True)
-    df = simulate()
-    ...rest stays the same...
 
 
 if __name__ == "__main__":
