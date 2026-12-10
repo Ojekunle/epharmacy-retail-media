@@ -6,6 +6,7 @@ incremental sales (predicted uplift x price) and returns the top ads.
 
 Endpoints:
     GET  /health    liveness check + live model version
+    GET  /metrics   request counts, error counts, latency percentiles
     POST /v1/rank   rank candidate sponsored products for one page view
 
 Usage:
@@ -14,18 +15,29 @@ Usage:
 """
 import json
 import time
+from collections import Counter, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import joblib
+import numpy as np
 import pandas as pd
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from pydantic import BaseModel, Field
 
 MODEL_DIR = Path("models")
+LATENCY_WINDOW = 10_000   # latency percentiles over the last N rank requests
 
 # Loaded once at startup, not on every request (loading takes ~100 ms).
 state = {}
+
+# In-memory metrics. In production these would be exported to a monitoring
+# system (e.g. Prometheus + Grafana, or Azure Monitor) and kept across restarts.
+metrics = {
+    "started_at": time.time(),
+    "requests_by_status": Counter(),   # e.g. {"200": 950, "422": 12, "500": 1}
+    "rank_latency_ms": deque(maxlen=LATENCY_WINDOW),
+}
 
 
 @asynccontextmanager
@@ -36,6 +48,23 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Sponsored products ranking", lifespan=lifespan)
+
+
+# --- Middleware: runs around every request -----------------------------------
+
+@app.middleware("http")
+async def track_requests(request: Request, call_next):
+    """Count every request by status code and time the ranking endpoint."""
+    start = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        metrics["requests_by_status"]["500"] += 1   # our bug, not the caller's
+        raise
+    metrics["requests_by_status"][str(response.status_code)] += 1
+    if request.url.path == "/v1/rank":
+        metrics["rank_latency_ms"].append((time.perf_counter() - start) * 1000)
+    return response
 
 
 # --- Request and response schemas --------------------------------------------
@@ -87,6 +116,33 @@ class RankResponse(BaseModel):
 @app.get("/health")
 def health():
     return {"status": "ok", "model_version": state["card"]["model_version"]}
+
+
+@app.get("/metrics")
+def get_metrics():
+    """Service health at a glance: traffic, errors and latency."""
+    by_status = metrics["requests_by_status"]
+    total = sum(by_status.values())
+    server_errors = sum(n for code, n in by_status.items() if code.startswith("5"))
+    client_errors = sum(n for code, n in by_status.items() if code.startswith("4"))
+
+    latencies = np.array(metrics["rank_latency_ms"])
+    if len(latencies):
+        latency = {f"p{q}": round(float(np.percentile(latencies, q)), 2)
+                   for q in (50, 95, 99)}
+    else:
+        latency = {"p50": None, "p95": None, "p99": None}
+
+    return {
+        "model_version": state["card"]["model_version"],
+        "uptime_seconds": round(time.time() - metrics["started_at"]),
+        "requests_total": total,
+        "requests_by_status": dict(by_status),
+        "client_error_rate": round(client_errors / total, 4) if total else 0.0,
+        "server_error_rate": round(server_errors / total, 4) if total else 0.0,
+        "rank_latency_ms": latency,
+        "latency_sample_size": len(latencies),
+    }
 
 
 @app.post("/v1/rank", response_model=RankResponse)
